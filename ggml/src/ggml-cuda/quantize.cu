@@ -136,10 +136,11 @@ __device__ __forceinline__ uint8_t compute_e8m0_scale(float amax) {
 
 
 // scatter: grid over tokens, quantize once, write to all the token's compact rows
+// input_scale: the static per-tensor scale of the activations (scale_b of the matmul), nullptr: the amax of each column / (6*448)
 template <typename src_t, bool scatter, bool use_aligned_float8>
 static __global__ void quantize_mmq_nvfp4(
         const src_t * __restrict__ x, const int32_t * __restrict__ ids, void * __restrict__ vy, float * __restrict__ scale,
-        const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
+        const float * __restrict__ input_scale, const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
         const int64_t ne0, const int64_t ne1, const int64_t ne2, const int n_expert_used) {
 #if defined(BLACKWELL_MMA_AVAILABLE)
 
@@ -155,7 +156,9 @@ static __global__ void quantize_mmq_nvfp4(
     const src_t * __restrict__  x_row = x + base_idx;
 
     float amax = 0.0f;
-    if constexpr (use_aligned_float8) {
+    if (input_scale != nullptr) {
+        // the column scale is known, no amax
+    } else if constexpr (use_aligned_float8) {
         for (int64_t i0 = 8 * threadIdx.x; i0 < ne00; i0 += 8 * blockDim.x) {
             const float8 v = quantize_load8(x_row + i0);
             amax = fmaxf(amax, fabsf(v.x));
@@ -188,7 +191,7 @@ static __global__ void quantize_mmq_nvfp4(
         amax = threadIdx.x < int(CUDA_QUANTIZE_BLOCK_SIZE_MMQ / WARP_SIZE) ? warp_amax[lane] : 0.0f;
         amax = warp_reduce_max<WARP_SIZE>(amax);
         if (lane == 0) {
-            warp_amax[0] = amax / (6.0f * 448.0f);
+            warp_amax[0] = input_scale != nullptr ? *input_scale : amax / (6.0f * 448.0f);
             if constexpr (scatter) {
 #pragma unroll
                 for (int slot = 0; slot < n_expert_used; ++slot) {
@@ -253,7 +256,7 @@ static __global__ void quantize_mmq_nvfp4(
         }
     }
 #else
-    GGML_UNUSED_VARS(x, ids, vy, scale, ne00, s01, s02, s03, ne0, ne1, ne2, n_expert_used);
+    GGML_UNUSED_VARS(x, ids, vy, scale, input_scale, ne00, s01, s02, s03, ne0, ne1, ne2, n_expert_used);
     NO_DEVICE_CODE; // This is for Blackwell NVFP4 activations only.
 #endif // defined(BLACKWELL_MMA_AVAILABLE)
 
@@ -782,10 +785,11 @@ static void quantize_mmq_few_q8_1_launch(
 }
 
 // Each thread quantizes one sub-block of 16 values like quantize_mmq_nvfp4, columns beyond ne1 are zero.
-// A CUDA block takes a chunk of the sub-blocks of one column, so each CUDA block first reads the whole column for the column scale.
+// A CUDA block takes a chunk of the sub-blocks of one column, so each CUDA block first reads the whole column for the column scale,
+// unless input_scale (the static scale of the activations, scale_b of the matmul) gives it.
 template <typename src_t>
 static __global__ void quantize_mmq_few_nvfp4(
-        const src_t * x_ptr, void * vy_ptr, float * y_scale_ptr, const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
+        const src_t * x_ptr, void * vy_ptr, float * y_scale_ptr, const float * input_scale, const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
         const int ne1, const int ne2) {
 #if defined(BLACKWELL_MMA_AVAILABLE)
     ggml_cuda_pdl_lc();
@@ -800,17 +804,21 @@ static __global__ void quantize_mmq_few_nvfp4(
 
     ggml_cuda_pdl_sync();
 
-    float amax = 0.0f;
-    if (col < ne1) {
-        for (int64_t i0 = 4*threadIdx.x; i0 < ne00; i0 += 4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ) {
-            const float4 v = quantize_load4(x_row + i0, 0);
-            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+    float col_scale;
+    if (input_scale != nullptr) {
+        col_scale = *input_scale;
+    } else {
+        float amax = 0.0f;
+        if (col < ne1) {
+            for (int64_t i0 = 4*threadIdx.x; i0 < ne00; i0 += 4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ) {
+                const float4 v = quantize_load4(x_row + i0, 0);
+                amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+            }
         }
+        __shared__ float amax_warp[CUDA_QUANTIZE_BLOCK_SIZE_MMQ/WARP_SIZE];
+        amax = block_reduce<block_reduce_method::MAX, CUDA_QUANTIZE_BLOCK_SIZE_MMQ>(amax, amax_warp);
+        col_scale = amax / (6.0f * 448.0f);
     }
-    __shared__ float amax_warp[CUDA_QUANTIZE_BLOCK_SIZE_MMQ/WARP_SIZE];
-    amax = block_reduce<block_reduce_method::MAX, CUDA_QUANTIZE_BLOCK_SIZE_MMQ>(amax, amax_warp);
-
-    const float col_scale = amax / (6.0f * 448.0f);
     if (blockIdx.y == 0 && threadIdx.x == 0) {
         y_scale[blockIdx.z*gridDim.x + col] = col_scale;
     }
@@ -847,13 +855,13 @@ static __global__ void quantize_mmq_few_nvfp4(
     }
     ((uint8_t *) (yg + 4*(2*WARP_SIZE + g) + ib))[sub] = code;
 #else
-    GGML_UNUSED_VARS(x_ptr, vy_ptr, y_scale_ptr, ne00, s01, s02, s03, ne1, ne2);
+    GGML_UNUSED_VARS(x_ptr, vy_ptr, y_scale_ptr, input_scale, ne00, s01, s02, s03, ne1, ne2);
     NO_DEVICE_CODE;
 #endif // defined(BLACKWELL_MMA_AVAILABLE)
 }
 
 void quantize_mmq_few_nvfp4_cuda(
-        const void * x, const ggml_type type_src1, void * vy, float * y_scale, const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
+        const void * x, const ggml_type type_src1, void * vy, float * y_scale, const float * input_scale, const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
         const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {
     GGML_ASSERT(ne00 % QK_K == 0);
 
@@ -863,7 +871,7 @@ void quantize_mmq_few_nvfp4_cuda(
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(num_blocks, block_size, 0, stream);
     quantize_launch_typed(x, type_src1, [&](auto * x_t) {
         using src_t = std::remove_cv_t<std::remove_pointer_t<decltype(x_t)>>;
-        ggml_cuda_kernel_launch(quantize_mmq_few_nvfp4<src_t>, launch_params, x_t, vy, y_scale, ne00, s01, s02, s03, (int) ne1, (int) ne2);
+        ggml_cuda_kernel_launch(quantize_mmq_few_nvfp4<src_t>, launch_params, x_t, vy, y_scale, input_scale, ne00, s01, s02, s03, (int) ne1, (int) ne2);
     });
 }
 
@@ -1043,7 +1051,7 @@ void quantize_scatter_mmq_q8_1_cuda(
 // scatter=true reuses the quant kernels: grid over tokens, ids = inverse map (token slot -> compact row)
 template <typename src_t>
 static void quantize_scatter_mmq_fp4_cuda(
-        const src_t * x, const int32_t * ids_src1_inv, void * vy, float * scale, const ggml_type type_src0, const bool use_aligned_float8,
+        const src_t * x, const int32_t * ids_src1_inv, void * vy, float * scale, const float * input_scale, const ggml_type type_src0, const bool use_aligned_float8,
         const int64_t ne00, const int64_t stride_token, const int64_t ne0,
         const int64_t n_tokens, const int64_t nrows_dst, const int n_expert_used, cudaStream_t stream) {
     GGML_ASSERT(ne0 > 0);
@@ -1054,10 +1062,10 @@ static void quantize_scatter_mmq_fp4_cuda(
         const dim3 num_blocks(n_tokens, 1, 1);
         if (use_aligned_float8) {
             quantize_mmq_nvfp4<src_t, true, true><<<num_blocks, block_size, 0, stream>>>(
-                x, ids_src1_inv, vy, scale, ne00, /*s01=*/0, /*s02=*/stride_token, /*s03=*/0, ne0, /*ne1=*/nrows_dst, /*ne2=*/1, n_expert_used);
+                x, ids_src1_inv, vy, scale, input_scale, ne00, /*s01=*/0, /*s02=*/stride_token, /*s03=*/0, ne0, /*ne1=*/nrows_dst, /*ne2=*/1, n_expert_used);
         } else {
             quantize_mmq_nvfp4<src_t, true, false><<<num_blocks, block_size, 0, stream>>>(
-                x, ids_src1_inv, vy, scale, ne00, /*s01=*/0, /*s02=*/stride_token, /*s03=*/0, ne0, /*ne1=*/nrows_dst, /*ne2=*/1, n_expert_used);
+                x, ids_src1_inv, vy, scale, input_scale, ne00, /*s01=*/0, /*s02=*/stride_token, /*s03=*/0, ne0, /*ne1=*/nrows_dst, /*ne2=*/1, n_expert_used);
         }
     } else {
         GGML_ASSERT(type_src0 == GGML_TYPE_MXFP4);
@@ -1072,18 +1080,18 @@ static void quantize_scatter_mmq_fp4_cuda(
 }
 
 void quantize_scatter_mmq_fp4_cuda(
-        const void * x, const ggml_type type_src1, const int32_t * ids_src1_inv, void * vy, float * scale, const ggml_type type_src0,
+        const void * x, const ggml_type type_src1, const int32_t * ids_src1_inv, void * vy, float * scale, const float * input_scale, const ggml_type type_src0,
         const bool use_aligned_float8, const int64_t ne00, const int64_t stride_token, const int64_t ne0,
         const int64_t n_tokens, const int64_t nrows_dst, const int n_expert_used, cudaStream_t stream) {
     quantize_launch_typed(x, type_src1, [&](auto * x_t) {
-        quantize_scatter_mmq_fp4_cuda(x_t, ids_src1_inv, vy, scale, type_src0, use_aligned_float8, ne00, stride_token, ne0,
+        quantize_scatter_mmq_fp4_cuda(x_t, ids_src1_inv, vy, scale, input_scale, type_src0, use_aligned_float8, ne00, stride_token, ne0,
             n_tokens, nrows_dst, n_expert_used, stream);
     });
 }
 
 template <typename src_t>
 static void quantize_mmq_fp4_cuda(
-        const src_t * x, const int32_t * ids, void * vy, float * scale, const ggml_type type_src0, const bool use_aligned_float8,
+        const src_t * x, const int32_t * ids, void * vy, float * scale, const float * input_scale, const ggml_type type_src0, const bool use_aligned_float8,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
         const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {
     GGML_ASSERT(type_src0 == GGML_TYPE_MXFP4 || type_src0 == GGML_TYPE_NVFP4);
@@ -1096,10 +1104,10 @@ static void quantize_mmq_fp4_cuda(
         const dim3 num_blocks(ne1, ne2 * ne3, 1);
         if (use_aligned_float8) {
             quantize_mmq_nvfp4<src_t, false, true><<<num_blocks, block_size, 0, stream>>>(
-                x, ids, vy, scale, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0);
+                x, ids, vy, scale, input_scale, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0);
         } else {
             quantize_mmq_nvfp4<src_t, false, false><<<num_blocks, block_size, 0, stream>>>(
-                x, ids, vy, scale, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0);
+                x, ids, vy, scale, input_scale, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0);
         }
     } else {
         GGML_ASSERT(ne0 % (2 * QK_MXFP4) == 0);
@@ -1117,10 +1125,10 @@ static void quantize_mmq_fp4_cuda(
 }
 
 void quantize_mmq_fp4_cuda(
-        const void * x, const ggml_type type_src1, const int32_t * ids, void * vy, float * scale, const ggml_type type_src0,
+        const void * x, const ggml_type type_src1, const int32_t * ids, void * vy, float * scale, const float * input_scale, const ggml_type type_src0,
         const bool use_aligned_float8, const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
         const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {
     quantize_launch_typed(x, type_src1, [&](auto * x_t) {
-        quantize_mmq_fp4_cuda(x_t, ids, vy, scale, type_src0, use_aligned_float8, ne00, s01, s02, s03, ne0, ne1, ne2, ne3, stream);
+        quantize_mmq_fp4_cuda(x_t, ids, vy, scale, input_scale, type_src0, use_aligned_float8, ne00, s01, s02, s03, ne0, ne1, ne2, ne3, stream);
     });
 }
