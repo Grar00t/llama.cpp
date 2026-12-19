@@ -3488,6 +3488,7 @@ static int iq2_find_best_neighbour_cached(iq2_neighbour_cache * cache, int patte
 static void quantize_row_iq2_xxs_impl(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t n, const float * GGML_RESTRICT quant_weights) {
 
     const int gindex = iq2_data_index(GGML_TYPE_IQ2_XXS);
+    int zero_sign = 0;
 
     const uint64_t * kgrid_q2xs      = iq2_data[gindex].grid;
     const int      * kmap_q2xs       = iq2_data[gindex].map;
@@ -3537,10 +3538,11 @@ static void quantize_row_iq2_xxs_impl(const float * GGML_RESTRICT x, void * GGML
                 int nflip = 0;
                 uint8_t s = 0;
                 for (int i = 0; i < 8; ++i) {
-                    if (xb[8*k + i] >= 0) xval[8*k + i] = xb[8*k + i];
-                    else {
-                        xval[8*k + i] = -xb[8*k + i]; ++nflip; s |= (1 << i);
-                    }
+                    const float xv = xb[8*k + i];
+                    // alternate sign of exact zeros in row order: no DC bias
+                    const int neg = xv == 0 ? (zero_sign++ & 1) : signbit(xv);
+                    xval[8*k + i] = fabsf(xv);
+                    if (neg) { ++nflip; s |= (1 << i); }
                 }
                 if (nflip%2) {
                     int imin = 0; float min = weight[8*k+imin]*xb[8*k+imin]*xb[8*k+imin];
@@ -3674,6 +3676,7 @@ static void quantize_row_iq2_xxs_impl(const float * GGML_RESTRICT x, void * GGML
 static void quantize_row_iq2_xs_impl(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t n, const float * GGML_RESTRICT quant_weights) {
 
     const int gindex = iq2_data_index(GGML_TYPE_IQ2_XS);
+    int zero_sign = 0;
 
     const uint64_t * kgrid_q2xs      = iq2_data[gindex].grid;
     const int      * kmap_q2xs       = iq2_data[gindex].map;
@@ -3727,10 +3730,11 @@ static void quantize_row_iq2_xs_impl(const float * GGML_RESTRICT x, void * GGML_
                 int nflip = 0;
                 uint8_t s = 0;
                 for (int i = 0; i < 8; ++i) {
-                    if (xb[8*k + i] >= 0) xval[8*k + i] = xb[8*k + i];
-                    else {
-                        xval[8*k + i] = -xb[8*k + i]; ++nflip; s |= (1 << i);
-                    }
+                    const float xv = xb[8*k + i];
+                    // alternate sign of exact zeros in row order: no DC bias
+                    const int neg = xv == 0 ? (zero_sign++ & 1) : signbit(xv);
+                    xval[8*k + i] = fabsf(xv);
+                    if (neg) { ++nflip; s |= (1 << i); }
                 }
                 if (nflip%2) {
                     int imin = 0; float min = weight[8*k+imin]*xb[8*k+imin]*xb[8*k+imin];
@@ -4151,6 +4155,7 @@ static void quantize_row_iq3_xxs_impl(int grid_size, const float * GGML_RESTRICT
         const float * GGML_RESTRICT quant_weights) {
 
     const int gindex = iq3_data_index(grid_size);
+    int zero_sign = 0;
 
     const uint32_t * kgrid_q3xs      = iq3_data[gindex].grid;
     const int      * kmap_q3xs       = iq3_data[gindex].map;
@@ -4220,10 +4225,11 @@ static void quantize_row_iq3_xxs_impl(int grid_size, const float * GGML_RESTRICT
                 int nflip = 0;
                 uint8_t s = 0;
                 for (int i = 0; i < 8; ++i) {
-                    if (xb[8*k + i] >= 0) xval[8*k + i] = xb[8*k + i];
-                    else {
-                        xval[8*k + i] = -xb[8*k + i]; ++nflip; s |= (1 << i);
-                    }
+                    const float xv = xb[8*k + i];
+                    // alternate sign of exact zeros in row order: no DC bias
+                    const int neg = xv == 0 ? (zero_sign++ & 1) : signbit(xv);
+                    xval[8*k + i] = fabsf(xv);
+                    if (neg) { ++nflip; s |= (1 << i); }
                 }
                 if (nflip%2) {
                     int imin = 0; float min = weight[8*k+imin]*xb[8*k+imin]*xb[8*k+imin];
@@ -4391,6 +4397,7 @@ static void quantize_row_iq3_s_impl(int block_size, const float * GGML_RESTRICT 
         uint8_t * block_signs) {
 
     const int gindex = iq3_data_index(512);
+    int zero_sign = 0;
 
     const uint32_t * kgrid_q3xs      = iq3_data[gindex].grid;
     const int      * kmap_q3xs       = iq3_data[gindex].map;
@@ -4439,10 +4446,11 @@ static void quantize_row_iq3_s_impl(int block_size, const float * GGML_RESTRICT 
             for (int k = 0; k < bs8; ++k) {
                 uint8_t s = 0;
                 for (int i = 0; i < 8; ++i) {
-                    if (xb[8*k + i] >= 0) xval[8*k + i] = xb[8*k + i];
-                    else {
-                        xval[8*k + i] = -xb[8*k + i]; s |= (1 << i);
-                    }
+                    const float xv = xb[8*k + i];
+                    // alternate sign of exact zeros in row order: no DC bias
+                    const int neg = xv == 0 ? (zero_sign++ & 1) : signbit(xv);
+                    xval[8*k + i] = fabsf(xv);
+                    if (neg) { s |= (1 << i); }
                 }
                 block_signs[k] = s;
             }
@@ -5326,6 +5334,7 @@ void quantize_row_iq4_xs_ref(const float * GGML_RESTRICT x, block_iq4_xs * GGML_
 static void quantize_row_iq2_s_impl(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t n, const float * GGML_RESTRICT quant_weights) {
 
     const int gindex = iq2_data_index(GGML_TYPE_IQ2_S);
+    int zero_sign = 0;
 
     const uint64_t * kgrid_q2xs      = iq2_data[gindex].grid;
     const int      * kmap_q2xs       = iq2_data[gindex].map;
@@ -5379,10 +5388,11 @@ static void quantize_row_iq2_s_impl(const float * GGML_RESTRICT x, void * GGML_R
             for (int k = 0; k < 2; ++k) {
                 uint8_t s = 0;
                 for (int i = 0; i < 8; ++i) {
-                    if (xb[8*k + i] >= 0) xval[8*k + i] = xb[8*k + i];
-                    else {
-                        xval[8*k + i] = -xb[8*k + i]; s |= (1 << i);
-                    }
+                    const float xv = xb[8*k + i];
+                    // alternate sign of exact zeros in row order: no DC bias
+                    const int neg = xv == 0 ? (zero_sign++ & 1) : signbit(xv);
+                    xval[8*k + i] = fabsf(xv);
+                    if (neg) { s |= (1 << i); }
                 }
                 block_signs[k] = s;
             }
