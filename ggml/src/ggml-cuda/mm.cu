@@ -231,6 +231,13 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     // Theoretically cublasGemmStridedBatchedEx would always work, even for a single matrix.
     // However, for some old NVIDIA and AMD GPUs the strided/Ex GEMM is much slower,
     //     probably because the internal kernel selection logic is suboptimal.
+    const bool strict_f32 = compute_type == GGML_TYPE_F32 && ggml_prec_get_src(dst, 1) == GGML_PREC_F32;
+    const auto gemm_algo = strict_f32 ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
+    auto math_mode_prev = CUBLAS_TF32_TENSOR_OP_MATH;
+    if (strict_f32) {
+        CUBLAS_CHECK(cublasGetMathMode(cublas_h, &math_mode_prev));
+        CUBLAS_CHECK(cublasSetMathMode(cublas_h, CUBLAS_DEFAULT_MATH));
+    }
     if (compute_type == GGML_TYPE_F32 && ne12 == 1 && ne13 == 1) {
         CUBLAS_CHECK(
             cublasSgemm(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
@@ -246,7 +253,7 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                            src1_ptr, cu_data_type_b, s11,
                     beta,   dst_ptr, cu_data_type,   ldc,
                     cu_compute_type,
-                    CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                    gemm_algo));
     } else if (r2 == 1 && r3 == 1 && is_src0_cont_2 && is_src1_cont_2) {
         // with a [0, 2, 1, 3] perm. and ne02==1 the matrix strides need to be determined from dim 3:
         const int64_t sma = ne02 == 1 ? s03 : s02;
@@ -262,7 +269,7 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                 beta,   dst_ptr, cu_data_type,   ldc, ne1*ldc, // strideC
                 ne12*ne13,
                 cu_compute_type,
-                CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                gemm_algo));
     } else if (r2 == 1 && ne03 == 1 && ne02 > 1 && is_src0_cont_2 && is_src1_cont_2) {
         // src0 is broadcast across dim 3 only and src0, src1 are contiguous across dim 2
         // use one cublasGemmStridedBatchedEx per dim 3 index
@@ -276,7 +283,7 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                     beta,   dst_ptr + i13*nbd3, cu_data_type,   ldc, stride_c, // strideC
                     ne12,
                     cu_compute_type,
-                    CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                    gemm_algo));
         }
     } else {
         const size_t nb02_eff = s02 * sizeof(cuda_t);
@@ -326,7 +333,7 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                     beta,  (      void **) (ptrs_dst.get() + 0*ne23), cu_data_type,   ldc,
                     ne23,
                     cu_compute_type,
-                    CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                    gemm_algo));
         } else {
             for (int64_t i13 = 0; i13 < ne13; ++i13) {
                 const int64_t i03 = i13 / r3;
@@ -350,11 +357,15 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                                            b_i, cu_data_type_b, s11,
                                     beta,  c_i, cu_data_type,   ldc,
                                     cu_compute_type,
-                                    CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                                    gemm_algo));
                     }
                 }
             }
         }
+    }
+
+    if (strict_f32) {
+        CUBLAS_CHECK(cublasSetMathMode(cublas_h, math_mode_prev));
     }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
@@ -517,7 +528,8 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE
         && ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) && src0->view_src;
     // MMVQ, MMQ and MMVF (BF16 and FP8 weights) also read a BF16 src1, MMF only an F32 src1
-    if (bad_padding_clear || (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) ||
+    if (bad_padding_clear || ggml_prec_get_src(dst, 1) == GGML_PREC_F32 ||
+            (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) ||
             (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_BF16)) {
         return ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
     }
