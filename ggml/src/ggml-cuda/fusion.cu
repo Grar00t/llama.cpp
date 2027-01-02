@@ -1282,7 +1282,7 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         if (ggml_cuda_should_fuse_rms_norm_mul_rope(rms_norm, mul, rope)) {
             // a block reads its row before it writes it, so the output may be the norm input itself but must not overlap it otherwise
             const ggml_tensor * x = rms_norm->src[0];
-            const bool x_in_place = x->data == rope->data && ggml_are_same_stride(x, rope);
+            const bool x_in_place = false; // reject in-place rms_norm+mul+rope aliasing
             int out_nodes[] = { node_idx + 2 };
             return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1, x_in_place ? x : nullptr);
         }
@@ -1419,7 +1419,7 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
             return false;
         }
 
-        if (add && (!ggml_is_contiguous(add->src[0]) || !ggml_is_contiguous_rows(add->src[1]))) {
+        if (add && (!ggml_is_contiguous(add->src[0]) || !ggml_is_contiguous_rows(add->src[1]) || ggml_cuda_tensors_overlap(rms_norm->src[0], add) || ggml_cuda_tensors_overlap(add->src[0], add) || ggml_cuda_tensors_overlap(add->src[1], add))) {
             return false;
         }
 
