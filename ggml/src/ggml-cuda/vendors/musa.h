@@ -38,6 +38,7 @@ typedef uint32_t ggml_cuda_thread_mask_t;
 #define cublasGemmStridedBatchedEx mublasGemmStridedBatchedEx
 #define cublasHandle_t mublasHandle_t
 #define cublasSetMathMode mublasSetMathMode
+#define cublasGetMathMode mublasGetMathMode
 #define cublasSetStream mublasSetStream
 #define cublasSgemm mublasSgemm
 #define cublasSgemmBatched mublasSgemmBatched
